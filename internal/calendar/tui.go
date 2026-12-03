@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -127,6 +128,128 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// eventRows stacks events without widening day columns and keeps every day aligned.
+func (m Model) eventRows(label string, cells [][]CalendarEvent, now time.Time) []string {
+	height := 1
+	for _, events := range cells {
+		height = max(height, len(events))
+	}
+	var rows []string
+	for row := range height {
+		parts := []string{TimeLabelStyle.Width(7).Render(label)}
+		label = ""
+		for d, events := range cells {
+			cell := EmptyStyle.Width(m.ColWidth).Render("")
+			if row < len(events) {
+				e := events[row]
+				cell = renderEvent(e, m.ColWidth, now)
+			}
+			parts = append(parts, cell)
+			if d < len(cells)-1 {
+				parts = append(parts, SeparatorStyle.Width(1).Render("│"))
+			}
+		}
+		rows = append(rows, strings.Join(parts, ""))
+	}
+	return rows
+}
+
+func renderEvent(e CalendarEvent, width int, now time.Time) string {
+	style := EventStyle
+	if !e.AllDay && !now.Before(e.StartTime) && now.Before(e.EndTime) {
+		style = EventStyleActive
+	}
+	title := strings.Join(strings.Fields(e.Title), " ")
+	return style.Background(GetColorValue(e.Color)).Width(width).MaxWidth(width).MaxHeight(1).Render(title)
+}
+
+// timedRows reserves fixed lanes for each connected group of overlapping slots.
+func (m Model) timedRows(start, end, now time.Time) []string {
+	type block struct {
+		event            CalendarEvent
+		start, end, lane int
+	}
+	rows := make([]string, int(end.Sub(start)/(30*time.Minute)))
+	for i := range rows {
+		rows[i] = EmptyStyle.Width(m.ColWidth).Render("")
+	}
+	var blocks []block
+	for _, e := range m.Events {
+		if e.AllDay || !e.EndTime.After(e.StartTime) {
+			continue
+		}
+		b := block{event: e, start: -1}
+		for slot := range rows {
+			t := start.Add(time.Duration(slot) * 30 * time.Minute)
+			if e.StartTime.Before(t.Add(30*time.Minute)) && e.EndTime.After(t) {
+				if b.start == -1 {
+					b.start = slot
+				}
+				b.end = slot + 1
+			}
+		}
+		if b.start != -1 {
+			blocks = append(blocks, b)
+		}
+	}
+	slices.SortFunc(blocks, func(a, b block) int {
+		if c := a.event.StartTime.Compare(b.event.StartTime); c != 0 {
+			return c
+		}
+		if c := b.event.EndTime.Compare(a.event.EndTime); c != 0 {
+			return c
+		}
+		return strings.Compare(a.event.Title, b.event.Title)
+	})
+	for first := 0; first < len(blocks); {
+		last, groupEnd := first, blocks[first].end
+		var laneEnds []int
+		for last < len(blocks) && blocks[last].start < groupEnd {
+			b := &blocks[last]
+			lane := 0
+			for lane < len(laneEnds) && laneEnds[lane] > b.start {
+				lane++
+			}
+			if lane == len(laneEnds) {
+				laneEnds = append(laneEnds, b.end)
+			} else {
+				laneEnds[lane] = b.end
+			}
+			b.lane = lane
+			groupEnd = max(groupEnd, b.end)
+			last++
+		}
+		laneCount := min(len(laneEnds), max(1, (m.ColWidth+1)/2))
+		available := m.ColWidth - laneCount + 1
+		for slot := blocks[first].start; slot < groupEnd; slot++ {
+			cells := make([]string, laneCount)
+			for lane := range laneCount {
+				width := (lane+1)*available/laneCount - lane*available/laneCount
+				cells[lane] = EmptyStyle.Width(width).Render("")
+				for _, b := range blocks[first:last] {
+					if b.lane == lane && b.start <= slot && slot < b.end {
+						e := b.event
+						if slot != b.start {
+							e.Title = ""
+						}
+						cells[lane] = renderEvent(e, width, now)
+					}
+				}
+			}
+			// shortcut: more lanes than terminal cells show +; widen the day to see every title.
+			for _, b := range blocks[first:last] {
+				if b.lane >= laneCount && b.start <= slot && slot < b.end {
+					width := available - (laneCount-1)*available/laneCount
+					cells[laneCount-1] = EmptyStyle.Width(width).Render("+")
+				}
+			}
+			rows[slot] = strings.Join(cells, SeparatorStyle.Render("│"))
+		}
+		first = last
+	}
+	return rows
+}
+
 func (m Model) View() tea.View {
 	v := tea.NewView("")
 	v.AltScreen = true
@@ -148,15 +271,32 @@ func (m Model) View() tea.View {
 		}
 		headerParts = append(headerParts, HeaderStyle.Width(m.ColWidth).Render(dayLabel))
 		if d < m.ColumnCount-1 {
-			headerParts = append(headerParts, SeparatorStyle.Width(1).Render("|"))
+			headerParts = append(headerParts, SeparatorStyle.Width(1).Render("│"))
 		}
 	}
 
 	var tableRows []string
 	tableRows = append(tableRows, strings.Join(headerParts, ""))
 
-	// Time rows (30-minute intervals)
 	now := utils.GetNowLocalAdjusted()
+	allDay := make([][]CalendarEvent, m.ColumnCount)
+	for d := range m.ColumnCount {
+		date := m.StartDate.AddDate(0, 0, d).Format(time.DateOnly)
+		for _, e := range m.Events {
+			if e.AllDay && date >= e.StartTime.Format(time.DateOnly) && date < e.EndTime.Format(time.DateOnly) {
+				allDay[d] = append(allDay[d], e)
+			}
+		}
+	}
+	tableRows = append(tableRows, m.eventRows("All-day", allDay, now)...)
+
+	timedDays := make([][]string, m.ColumnCount)
+	for d := range m.ColumnCount {
+		day := m.StartDate.AddDate(0, 0, d)
+		timedDays[d] = m.timedRows(day.Add(time.Duration(startHour)*time.Hour), day.Add(time.Duration(endHour)*time.Hour), now)
+	}
+
+	// Time rows (30-minute intervals)
 	for hour := startHour; hour < endHour; hour++ {
 		for min := 0; min < 60; min += 30 {
 			var timeLabel string
@@ -166,53 +306,14 @@ func (m Model) View() tea.View {
 				timeLabel = ""
 			}
 
-			var rowParts []string
-			rowParts = append(rowParts, TimeLabelStyle.Width(7).Render(timeLabel))
-
+			parts := []string{TimeLabelStyle.Width(7).Render(timeLabel)}
 			for d := range m.ColumnCount {
-				cellTime := m.StartDate.AddDate(0, 0, d).Add(time.Hour * time.Duration(hour)).Add(time.Minute * time.Duration(min))
-				cell := EmptyStyle.Width(m.ColWidth).Render("")
-
-				for _, e := range m.Events {
-					// Check if cellTime is within event duration
-					if cellTime.Equal(e.StartTime) || (cellTime.After(e.StartTime) && cellTime.Before(e.EndTime)) {
-						eventStart := e.StartTime
-						eventEnd := e.EndTime
-						totalSlots := int(eventEnd.Sub(eventStart).Minutes()) / 30
-						slotIndex := int(cellTime.Sub(eventStart).Minutes()) / 30
-						maxTitleLen := m.ColWidth - 2
-						title := e.Title
-
-						// Split title into chunks
-						var chunks []string
-						for i := 0; i < len(title); i += maxTitleLen {
-							end := i + maxTitleLen
-							if end > len(title) {
-								end = len(title)
-							}
-							chunks = append(chunks, title[i:end])
-						}
-
-						// Render chunk if within event duration and title length
-						if slotIndex < len(chunks) && slotIndex < totalSlots {
-							if now.After(e.StartTime) && now.Before(e.EndTime) {
-								cell = EventStyleActive.Background(GetColorValue(e.Color)).Width(m.ColWidth).Render(chunks[slotIndex])
-							} else {
-								cell = EventStyle.Background(GetColorValue(e.Color)).Width(m.ColWidth).Render(chunks[slotIndex])
-							}
-						} else if slotIndex < totalSlots {
-							cell = EventStyle.Background(GetColorValue(e.Color)).Width(m.ColWidth).Render("")
-						}
-						break
-					}
-				}
-
-				rowParts = append(rowParts, cell)
+				parts = append(parts, timedDays[d][(hour-startHour)*2+min/30])
 				if d < m.ColumnCount-1 {
-					rowParts = append(rowParts, SeparatorStyle.Width(1).Render("|"))
+					parts = append(parts, SeparatorStyle.Width(1).Render("│"))
 				}
 			}
-			tableRows = append(tableRows, strings.Join(rowParts, ""))
+			tableRows = append(tableRows, strings.Join(parts, ""))
 		}
 	}
 

@@ -27,7 +27,7 @@ func GetNextMeeting() (*CalendarEvent, error) {
 	// Filter out past events and the "CURRENT TIME" marker
 	var upcomingEvents []CalendarEvent
 	for _, event := range allEvents {
-		if event.StartTime.After(now) && event.Title != "CURRENT TIME" {
+		if !event.AllDay && event.StartTime.After(now) && event.Title != "CURRENT TIME" {
 			upcomingEvents = append(upcomingEvents, event)
 		}
 	}

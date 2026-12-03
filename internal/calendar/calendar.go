@@ -19,6 +19,7 @@ type CalendarEvent struct {
 	StartTime time.Time
 	EndTime   time.Time
 	Color     string
+	AllDay    bool
 }
 
 func ParseCalendars(color string, events *calendar.Events) ([]CalendarEvent, error) {
@@ -45,25 +46,19 @@ func ParseCalendars(color string, events *calendar.Events) ([]CalendarEvent, err
 			}
 			event.EndTime = endTime
 		} else if item.Start.Date != "" {
-			//// All-day event
-			//// For all-day events, the API returns "YYYY-MM-DD".
-			//// We can interpret this as the start of the day in UTC, or the local timezone
-			//// depending on requirements. For simplicity, we'll parse it as a date and
-			//// set time to midnight. Note that Google Calendar's all-day events
-			//// endDate is exclusive, so it might be the next day.
-			//startDate, err := time.Parse("2006-01-02", item.Start.Date)
-			//if err != nil {
-			//	return nil, fmt.Errorf("error parsing all-day start date for event '%s': %w", item.Summary, err)
-			//}
-			//event.StartTime = startDate
-			//
-			//endDate, err := time.Parse("2006-01-02", item.End.Date)
-			//if err != nil {
-			//	return nil, fmt.Errorf("error parsing all-day end date for event '%s': %w", item.Summary, err)
-			//}
-			//// For all-day events, Google Calendar's end date is exclusive.
-			//// To represent the end of the last day, subtract a nanosecond.
-			//event.EndTime = endDate.Add(-time.Nanosecond)
+			startDate, err := time.Parse(time.DateOnly, item.Start.Date)
+			if err != nil {
+				return nil, fmt.Errorf("error parsing all-day start date for event '%s': %w", item.Summary, err)
+			}
+			endDate, err := time.Parse(time.DateOnly, item.End.Date)
+			if err != nil {
+				return nil, fmt.Errorf("error parsing all-day end date for event '%s': %w", item.Summary, err)
+			}
+			if !endDate.After(startDate) {
+				return nil, fmt.Errorf("all-day event '%s' must end after its start date", item.Summary)
+			}
+			// Date-only values retain Google's exclusive end date, without timezone conversion.
+			event.StartTime, event.EndTime, event.AllDay = startDate, endDate, true
 		} else {
 			return nil, fmt.Errorf("event '%s' has no start or end time/date", item.Summary)
 		}
