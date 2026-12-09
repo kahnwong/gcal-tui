@@ -1,6 +1,6 @@
 module github.com/kahnwong/gcal-tui
 
-go 1.27.0
+go 1.27.5
 
 require (
 	charm.land/bubbletea/v2 v2.1.1
